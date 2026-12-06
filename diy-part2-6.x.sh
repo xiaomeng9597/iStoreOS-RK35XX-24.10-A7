@@ -7,16 +7,6 @@
 # Blog: https://p3terx.com
 #===============================================
 
-# 修改uhttpd配置文件，启用nginx
-# sed -i "/.*uhttpd.*/d" .config
-# sed -i '/.*\/etc\/init.d.*/d' package/network/services/uhttpd/Makefile
-# sed -i '/.*.\/files\/uhttpd.init.*/d' package/network/services/uhttpd/Makefile
-sed -i "s/:80/:81/g" package/network/services/uhttpd/files/uhttpd.config
-sed -i "s/:443/:4443/g" package/network/services/uhttpd/files/uhttpd.config
-cp -a $GITHUB_WORKSPACE/configfiles/etc/* package/base-files/files/etc/
-# ls package/base-files/files/etc/
-
-
 # 追加自定义内核配置项
 echo "CONFIG_PSI=y
 CONFIG_KPROBES=y
@@ -36,7 +26,7 @@ cp -a $GITHUB_WORKSPACE/configfiles/dts/rk3576/* target/linux/rockchip/dts/rk357
 
 
 #复制补丁文件到指定目录下
-cp -a $GITHUB_WORKSPACE/configfiles/packages/patch/* target/linux/rockchip/patches-6.6/
+cp -a $GITHUB_WORKSPACE/configfiles/packages/patches/* target/linux/rockchip/patches-6.6/
 
 
 # iStoreOS-settings
