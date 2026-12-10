@@ -1,0 +1,159 @@
+From: crackerjacques <jack@supremeoverlordjabs.co>
+Subject: [PATCH] mmc: sdhci-of-dwcmshc: rk3576: calibrate the HS400 DLL taps
+
+rk3576 is not handled by the mainline dwcmshc driver yet, but the HS400
+path it inherits from the revision-1 SoCs programs fixed DLL taps (TX and
+CMDOUT at 90 degrees, STRBIN at the generic default) and never feeds the
+measured DLL lock value back into the tap-value select. The rk3576 vendor
+driver does both: it reads the locked DLL value out of DLL_STATUS0 and
+supplies it as the tap-value select on every DLL clock line, and it uses
+different HS400 taps (TX 7, CMDOUT 7, STRBIN 5) plus BOTH_CLK_EDGE rather
+than EN_SRC_CLK_NEG on CMDOUT.
+
+Without that calibration the HS400 timing has very little margin on
+rk3576. Sustained I/O can stall with
+
+  mmc0: Timeout waiting for hardware interrupt.
+
+for CMD13/CMD18/CMD24 alike - the command or its data phase never
+completes, the block layer stalls for seconds, and a kernel compile or a
+large apt transaction grinds to a halt. Forcing the card down to HS200
+(by dropping mmc-hs400-1_8v/mmc-hs400-enhanced-strobe from the DT) makes
+the stalls disappear entirely, which points at the HS400 timing rather
+than at the card or the filesystem.
+
+6.6 mainline has no rk3576 support in this driver, so add the plumbing
+(DWCMSHC_RK3576 devtype, matching compatible and probe branch) and gate
+the calibration on it. rk3568 and rk3588 keep their existing taps, so the
+change is a no-op for them.
+
+Signed-off-by: crackerjacques <jack@supremeoverlordjabs.co>
+---
+
+--- a/drivers/mmc/host/sdhci-of-dwcmshc.c
++++ b/drivers/mmc/host/sdhci-of-dwcmshc.c
+@@ -66,6 +66,18 @@
+ #define DLL_CMDOUT_TAPNUM_FROM_SW	BIT(24)
+ #define DLL_CMDOUT_SRC_CLK_NEG		BIT(28)
+ #define DLL_CMDOUT_EN_SRC_CLK_NEG	BIT(29)
++#define DLL_CMDOUT_BOTH_CLK_EDGE	BIT(30)
++#define DLL_TAP_VALUE_SEL		BIT(25)
++#define DLL_TAP_VALUE_OFFSET		8
++
++/*
++ * HS400 DLL tap values used on rk3576, taken from the Rockchip vendor driver.
++ * rk3576 must feed the measured DLL lock value back into these tap selects,
++ * otherwise the HS400 timing has very little margin.
++ */
++#define DLL_TXCLK_TAPNUM_RK3576		0x7
++#define DLL_CMDOUT_TAPNUM_RK3576	0x7
++#define DLL_STRBIN_TAPNUM_RK3576	0x5
+ 
+ #define DLL_LOCK_WO_TMOUT(x) \
+ 	((((x) & DWCMSHC_EMMC_DLL_LOCKED) == DWCMSHC_EMMC_DLL_LOCKED) && \
+@@ -77,6 +89,7 @@
+ 
+ enum dwcmshc_rk_type {
+ 	DWCMSHC_RK3568,
++	DWCMSHC_RK3576,
+ 	DWCMSHC_RK3588,
+ };
+ 
+@@ -216,7 +229,7 @@
+ 	struct dwcmshc_priv *dwc_priv = sdhci_pltfm_priv(pltfm_host);
+ 	struct rk35xx_priv *priv = dwc_priv->priv;
+ 	u8 txclk_tapnum = DLL_TXCLK_TAPNUM_DEFAULT;
+-	u32 extra, reg;
++	u32 extra, reg, dll_lock_value;
+ 	int err;
+ 
+ 	host->mmc->actual_clock = 0;
+@@ -291,16 +304,44 @@
+ 		return;
+ 	}
+ 
++	dll_lock_value = ((sdhci_readl(host, DWCMSHC_EMMC_DLL_STATUS0) & 0xFF) * 2) & 0xFF;
++
+ 	extra = 0x1 << 16 | /* tune clock stop en */
+ 		0x3 << 17 | /* pre-change delay */
+ 		0x3 << 19;  /* post-change delay */
+ 	sdhci_writel(host, extra, dwc_priv->vendor_specific_area1 + DWCMSHC_EMMC_ATCTRL);
+ 
++	/*
++	 * rk3576: feed the measured DLL lock value back as the tap-value select
++	 * on the RX clock line. Without this the HS400 receive timing has very
++	 * little margin. Other revision-1 SoCs keep their existing settings.
++	 */
++	if (priv->devtype == DWCMSHC_RK3576 &&
++	    host->mmc->ios.timing == MMC_TIMING_MMC_HS400) {
++		extra = DWCMSHC_EMMC_DLL_DLYENA |
++			DLL_TAP_VALUE_SEL |
++			dll_lock_value << DLL_TAP_VALUE_OFFSET;
++		sdhci_writel(host, extra, DWCMSHC_EMMC_DLL_RXCLK);
++	}
++
+ 	if (host->mmc->ios.timing == MMC_TIMING_MMC_HS200 ||
+ 	    host->mmc->ios.timing == MMC_TIMING_MMC_HS400)
+ 		txclk_tapnum = priv->txclk_tapnum;
+ 
+-	if ((priv->devtype == DWCMSHC_RK3588) && host->mmc->ios.timing == MMC_TIMING_MMC_HS400) {
++	if (host->mmc->ios.timing == MMC_TIMING_MMC_HS400 &&
++	    priv->devtype == DWCMSHC_RK3576) {
++		txclk_tapnum = DLL_TXCLK_TAPNUM_RK3576;
++
++		extra = DLL_CMDOUT_SRC_CLK_NEG |
++			DLL_CMDOUT_BOTH_CLK_EDGE |
++			DWCMSHC_EMMC_DLL_DLYENA |
++			DLL_CMDOUT_TAPNUM_RK3576 |
++			DLL_CMDOUT_TAPNUM_FROM_SW |
++			DLL_TAP_VALUE_SEL |
++			dll_lock_value << DLL_TAP_VALUE_OFFSET;
++		sdhci_writel(host, extra, DECMSHC_EMMC_DLL_CMDOUT);
++	} else if (priv->devtype == DWCMSHC_RK3588 &&
++		   host->mmc->ios.timing == MMC_TIMING_MMC_HS400) {
+ 		txclk_tapnum = DLL_TXCLK_TAPNUM_90_DEGREES;
+ 
+ 		extra = DLL_CMDOUT_SRC_CLK_NEG |
+@@ -315,11 +356,21 @@
+ 		DLL_TXCLK_TAPNUM_FROM_SW |
+ 		DLL_RXCLK_NO_INVERTER << DWCMSHC_EMMC_DLL_RXCLK_SRCSEL |
+ 		txclk_tapnum;
++	if (priv->devtype == DWCMSHC_RK3576 &&
++	    host->mmc->ios.timing == MMC_TIMING_MMC_HS400)
++		extra |= DLL_TAP_VALUE_SEL |
++			 dll_lock_value << DLL_TAP_VALUE_OFFSET;
+ 	sdhci_writel(host, extra, DWCMSHC_EMMC_DLL_TXCLK);
+ 
+ 	extra = DWCMSHC_EMMC_DLL_DLYENA |
+-		DLL_STRBIN_TAPNUM_DEFAULT |
+ 		DLL_STRBIN_TAPNUM_FROM_SW;
++	if (priv->devtype == DWCMSHC_RK3576 &&
++	    host->mmc->ios.timing == MMC_TIMING_MMC_HS400)
++		extra |= DLL_STRBIN_TAPNUM_RK3576 |
++			 DLL_TAP_VALUE_SEL |
++			 dll_lock_value << DLL_TAP_VALUE_OFFSET;
++	else
++		extra |= DLL_STRBIN_TAPNUM_DEFAULT;
+ 	sdhci_writel(host, extra, DWCMSHC_EMMC_DLL_STRBIN);
+ }
+ 
+@@ -440,6 +491,10 @@
+ 		.data = &sdhci_dwcmshc_rk35xx_pdata,
+ 	},
+ 	{
++		.compatible = "rockchip,rk3576-dwcmshc",
++		.data = &sdhci_dwcmshc_rk35xx_pdata,
++	},
++	{
+ 		.compatible = "rockchip,rk3568-dwcmshc",
+ 		.data = &sdhci_dwcmshc_rk35xx_pdata,
+ 	},
+@@ -532,6 +587,8 @@
+ 
+ 		if (of_device_is_compatible(pdev->dev.of_node, "rockchip,rk3588-dwcmshc"))
+ 			rk_priv->devtype = DWCMSHC_RK3588;
++		else if (of_device_is_compatible(pdev->dev.of_node, "rockchip,rk3576-dwcmshc"))
++			rk_priv->devtype = DWCMSHC_RK3576;
+ 		else
+ 			rk_priv->devtype = DWCMSHC_RK3568;
+ 
